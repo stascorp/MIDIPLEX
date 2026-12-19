@@ -1,0 +1,182 @@
+name: Build
+
+on:
+  - push
+  - pull_request
+  - workflow_dispatch
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Enable .NET Framework 3.5 (includes .NET 2.0 and 3.0)
+        shell: pwsh
+        run: Enable-WindowsOptionalFeature -Online -FeatureName "NetFx3" -All -NoRestart
+
+      - name: Install build tools
+        shell: pwsh
+        run: |
+          $vjPath = "$env:TEMP\vjredist.exe"
+          $installerUrl = "https://archive.org/download/embarcadero-delphi-2010-lite-3.8/Embarcadero.Delphi.2010.RTM.v14.0.3615.26342.Lite.v3.8.exe"
+          $installerPath = "$env:TEMP\Delphi2010Lite.exe"
+          
+          Write-Host "Downloading Visual J# 2.0 Redistributable..."
+          Invoke-WebRequest -Uri "https://archive.org/download/embarcadero-delphi-2010-lite-3.8/vjredist.exe" -OutFile $vjPath
+          Write-Host "Installing Visual J# 2.0 Redistributable..."
+          Start-Process -FilePath $vjPath -ArgumentList '/q:a /c:"install /q"' -Wait
+          
+          Write-Host "Downloading Delphi 2010 Lite installer..."
+          Invoke-WebRequest -Uri $installerUrl -OutFile $installerPath
+          
+          Write-Host "Running silent installation..."
+          $proc = Start-Process -FilePath $installerPath -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR="C:\Delphi2010"' -PassThru
+          
+          while (-not $proc.HasExited) {
+            Get-Process -Name "bds" -ErrorAction SilentlyContinue | Stop-Process -Force
+            Start-Sleep -Seconds 2
+          }
+          # Final sweep in case bds.exe launched right as the installer exited
+          Start-Sleep -Seconds 2
+          Get-Process -Name "bds" -ErrorAction SilentlyContinue | Stop-Process -Force
+          
+          # Locate dcc32.exe dynamically in case the Lite installer nests folders
+          $dcc32 = Get-ChildItem -Path "C:\Delphi2010" -Filter "dcc32.exe" -Recurse | Select-Object -First 1
+          if (-not $dcc32) {
+            throw "Failed to locate dcc32.exe inside C:\Delphi2010 after installation."
+          }
+          
+          $delphiBin = $dcc32.DirectoryName
+          $delphiRoot = Split-Path -Path $delphiBin -Parent
+          Write-Host "Found Delphi bin at: $delphiBin"
+          
+          "DELPHI_BIN=$delphiBin" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "DELPHI_ROOT=$delphiRoot" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Compile resources and binary
+        shell: pwsh
+        run: |
+          [xml]$dproj = Get-Content "MIDIPLEX.dproj"
+          
+          function Get-DprojVer($keyName, $default = "") {
+            $node = $dproj.Project.ProjectExtensions.BorlandProject."Delphi.Personality".VersionInfo.VersionInfo | Where-Object { $_.Name -eq $keyName } | Select-Object -Last 1
+            if ($node -and -not [string]::IsNullOrWhiteSpace($node.'#text')) { return $node.'#text'.Trim() }
+            return $default
+          }
+          
+          function Get-VerKey($keyName, $default = "") {
+            $node = $dproj.Project.ProjectExtensions.BorlandProject."Delphi.Personality".VersionInfoKeys.VersionInfoKeys | Where-Object { $_.Name -eq $keyName } | Select-Object -Last 1
+            if ($node -and -not [string]::IsNullOrWhiteSpace($node.'#text')) { return $node.'#text'.Trim() }
+            return $default
+          }
+          
+          $dprFile = $dproj.Project.PropertyGroup.MainSource
+          $outDir = ([string]$dproj.Project.PropertyGroup.DCC_ExeOutput).Trim().TrimEnd('/\')
+          $appIcon = ([string]$dproj.Project.PropertyGroup.Icon_MainIcon).Trim()
+          
+          $major   = Get-DprojVer "MajorVer"
+          $minor   = Get-DprojVer "MinorVer"
+          $release = Get-DprojVer "Release"
+          $build   = Get-DprojVer "Build"
+          $locale  = Get-DprojVer "Locale"
+          
+          $verComma = "$major,$minor,$release,$build"
+          $verDot   = "$major.$minor.$release.$build"
+          $hexLang  = "{0:X4}" -f [int]$locale
+          
+          $company   = Get-VerKey "CompanyName"
+          $fileDesc  = Get-VerKey "FileDescription"
+          $fileVer   = Get-VerKey "FileVersion" $verDot
+          $intName   = Get-VerKey "InternalName"
+          $copyright = Get-VerKey "LegalCopyright"
+          $origName  = Get-VerKey "OriginalFilename"
+          $prodName  = Get-VerKey "ProductName"
+          $prodVer   = Get-VerKey "ProductVersion" $verDot
+          
+          $manifestXml = @"
+          <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+          <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+            
+            <dependency>
+              <dependentAssembly>
+                 <assemblyIdentity
+                    type="win32"
+                    name="Microsoft.Windows.Common-Controls"
+                    version="6.0.0.0"
+                    processorArchitecture="*"
+                    publicKeyToken="6595b64144ccf1df"
+                    language="*"
+                />
+              </dependentAssembly>
+            </dependency>
+            <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+              <security>
+                <requestedPrivileges>
+                  <requestedExecutionLevel
+                    level="asInvoker"
+                    uiAccess="false"/>
+                </requestedPrivileges>
+              </security>
+            </trustInfo>
+          </assembly>
+          "@
+          Set-Content -Path "MIDIPLEX.manifest" -Value $manifestXml -Encoding UTF8
+          
+          $rcLines = @()
+          $rcLines += "MAINICON ICON `"$appIcon`""
+          $rcLines += '1 24 "MIDIPLEX.manifest"'
+          
+          $rcLines += @"
+          1 VERSIONINFO
+          FILEVERSION $verComma
+          PRODUCTVERSION $verComma
+          FILEFLAGSMASK 0x3fL
+          FILEFLAGS 0x0L
+          FILEOS 0x40004L
+          FILETYPE 0x1L
+          FILESUBTYPE 0x0L
+          BEGIN
+            BLOCK "StringFileInfo"
+            BEGIN
+              BLOCK "${hexLang}04E4"
+              BEGIN
+                VALUE "CompanyName", "$company\0"
+                VALUE "FileDescription", "$fileDesc\0"
+                VALUE "FileVersion", "$fileVer\0"
+                VALUE "InternalName", "$intName\0"
+                VALUE "LegalCopyright", "$copyright\0"
+                VALUE "OriginalFilename", "$origName\0"
+                VALUE "ProductName", "$prodName\0"
+                VALUE "ProductVersion", "$prodVer\0"
+              END
+            END
+            BLOCK "VarFileInfo"
+            BEGIN
+              VALUE "Translation", 0x$hexLang, 1252
+            END
+          END
+          "@
+          
+          Set-Content -Path "MIDIPLEX.rc" -Value ($rcLines -join "`r`n") -Encoding Default
+          & "$env:DELPHI_BIN\brcc32.exe" MIDIPLEX.rc -foMIDIPLEX.res
+          
+          & "$env:DELPHI_BIN\dcc32.exe" `
+            -B `
+            -Q `
+            -E"$outDir" `
+            -N0"." `
+            -U"$env:DELPHI_ROOT\lib;$env:DELPHI_ROOT\lib\Obj" `
+            -I"$env:DELPHI_ROOT\lib" `
+            -R"$env:DELPHI_ROOT\lib" `
+            -NS"System;Xml;Data;Datasnap;Web;Soap;Winapi;System.Win;Vcl;Vcl.Imaging;Vcl.Touch;Vcl.Samples;Vcl.Shell" `
+            $dprFile
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: MIDIPLEX-Win32
+          path: bin/MIDIPLEX.exe
+          if-no-files-found: error

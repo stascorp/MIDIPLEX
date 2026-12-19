@@ -20,6 +20,7 @@
 			<Base>true</Base>
 		</PropertyGroup>
 		<PropertyGroup Condition="'$(Base)'!=''">
+			<Icon_MainIcon>Images\AppIcon.ico</Icon_MainIcon>
 			<DCC_ExeOutput>bin\</DCC_ExeOutput>
 			<DCC_DependencyCheckOutputName>bin\MIDIPLEX.exe</DCC_DependencyCheckOutputName>
 			<DCC_ImageBase>00400000</DCC_ImageBase>
