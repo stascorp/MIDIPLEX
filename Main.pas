@@ -1563,6 +1563,36 @@ var
   TracksInfo: Array of TrackInfo;
   I: Integer;
   M: TMemoryStream;
+
+  procedure VerifyTimbreCache(var T: TMemoryStream);
+  var
+    W: Word;
+  begin
+    if T.Size < SizeOf(W) then
+    begin
+      Log.Lines.Add('[*] Warning: Incorrect TIMB size.');
+      Exit;
+    end;
+    T.ReadBuffer(W, SizeOf(W));
+    if T.Size < W * 2 + SizeOf(W) then
+    begin
+      Log.Lines.Add('[*] Warning: TIMB does not fit '+IntToStr(W)+' timbres.');
+      Exit;
+    end;
+    if Odd(T.Size) then
+      Log.Lines.Add('[*] Warning: TIMB size should be multiple of 2.');
+    if T.Size > W * 2 + SizeOf(W) then
+      Log.Lines.Add('[*] Warning: TIMB chunk contains extra data.');
+    Log.Lines.Add('  Timbre cache: '+IntToStr(W)+' entries.');
+    while T.Position < T.Size do
+    begin
+      T.ReadBuffer(W, SizeOf(W));
+      if Hi(W) = $7F then
+        Log.Lines.Add('    Drum '+IntToStr(Lo(W))+' Bank '+IntToStr(Hi(W)))
+      else
+        Log.Lines.Add('    Inst '+IntToStr(Lo(W))+' Bank '+IntToStr(Hi(W)));
+    end;
+  end;
 begin
   Result := False;
   Log.Lines.Add('[*] Reading Extended MIDI file...');
@@ -1607,6 +1637,17 @@ begin
       for I := 0 to Tracks - 1 do
       begin
         IFFGetNodes('IFF', F.Memory, Nodes[I].DataOffs, Nodes[I].Size, NodeData);
+        IFFSearchNode(NodeData, FNodes, 'TIMB');
+        if Length(FNodes) > 0 then
+        begin
+          Log.Lines.Add('[*] TIMB found on track #'+IntToStr(I)+' ('+IntToStr(FNodes[0].Size)+' bytes).');
+          F.Seek(FNodes[0].DataOffs, soFromBeginning);
+          M := TMemoryStream.Create;
+          M.SetSize(FNodes[0].Size);
+          F.ReadBuffer(M.Memory^, M.Size);
+          VerifyTimbreCache(M);
+          M.Free;
+        end;
         IFFSearchNode(NodeData, FNodes, 'EVNT');
         SetLength(TracksInfo, Length(TracksInfo) + 1);
         if Length(FNodes) > 0 then
@@ -4906,16 +4947,17 @@ var
   C, Cnt: Cardinal;
   I, J: Integer;
   Track: TMemoryStream;
+  Banks: Array[0..15] of Byte;
   Timbre: Array of Byte;
   Events: TMemoryStream;
 
-  function TimbreAdded(B: Byte): Boolean;
+  function TimbreAdded(Inst, Bank: Byte): Boolean;
   var
     I: Integer;
   begin
     Result := True;
-    for I := 0 to Length(Timbre) - 1 do
-      if (I mod 2 = 0) and (Timbre[I] = B) then
+    for I := 0 to (Length(Timbre) div 2) - 1 do
+      if (Timbre[I * 2] = Inst) and (Timbre[I * 2 + 1] = Bank) then
         Exit;
     Result := False;
   end;
@@ -4958,34 +5000,35 @@ begin
     F.WriteBuffer(PAnsiChar(FORM)^, 4);
     Track := TMemoryStream.Create;
     SetLength(Timbre, 0);
+    FillChar(Banks, SizeOf(Banks), 0);
     for J := 0 to Length(TrackData[I].Data) - 1 do
-      case TrackData[I].Data[J].Status shr 4 of
-        11:
-          if TrackData[I].Data[J].BParm1 = 114 then
-            if Odd(Length(Timbre)) then
-            begin
-              SetLength(Timbre, Length(Timbre) + 1);
-              Timbre[Length(Timbre) - 1] := TrackData[I].Data[J].BParm2;
-            end;
-        12:
-          if not TimbreAdded(TrackData[I].Data[J].BParm1) then
+    begin
+      if TrackData[I].Data[J].Status and $F = 9 then
+      begin
+        if TrackData[I].Data[J].Status shr 4 = 9 then
+          if not TimbreAdded(TrackData[I].Data[J].BParm1, $7F) then
           begin
-            if Odd(Length(Timbre)) then
-            begin
-              SetLength(Timbre, Length(Timbre) + 1);
-              Timbre[Length(Timbre) - 1] := 0;
-            end;
-            SetLength(Timbre, Length(Timbre) + 1);
-            Timbre[Length(Timbre) - 1] := TrackData[I].Data[J].BParm1;
+            SetLength(Timbre, Length(Timbre) + 2);
+            Timbre[High(Timbre) - 1] := TrackData[I].Data[J].BParm1;
+            Timbre[High(Timbre)] := $7F;
           end;
       end;
+      case TrackData[I].Data[J].Status shr 4 of
+        11:
+          if (TrackData[I].Data[J].BParm1 = 114)
+          and (TrackData[I].Data[J].BParm2 < 127) then
+            Banks[TrackData[I].Data[J].Status and $F] := TrackData[I].Data[J].BParm2;
+        12:
+          if not TimbreAdded(TrackData[I].Data[J].BParm1, Banks[TrackData[I].Data[J].Status and $F]) then
+          begin
+            SetLength(Timbre, Length(Timbre) + 2);
+            Timbre[High(Timbre) - 1] := TrackData[I].Data[J].BParm1;
+            Timbre[High(Timbre)] := Banks[TrackData[I].Data[J].Status and $F];
+          end;
+      end;
+    end;
     if Length(Timbre) > 0 then
     begin
-      if Odd(Length(Timbre)) then
-      begin
-        SetLength(Timbre, Length(Timbre) + 1);
-        Timbre[Length(Timbre) - 1] := 0;
-      end;
       Track.WriteBuffer(PAnsiChar(TIMB)^, 4);
       C := 2 + Length(Timbre);
       C := (C shr 24) or ((C shr 8) and $FF00)
