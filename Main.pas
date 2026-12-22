@@ -5015,7 +5015,8 @@ begin
       end;
       case TrackData[I].Data[J].Status shr 4 of
         11:
-          if (TrackData[I].Data[J].BParm1 = 114)
+          if ((TrackData[I].Data[J].BParm1 = 0) or // Bank Select
+              (TrackData[I].Data[J].BParm1 = 114)) // AIL Bank Select
           and (TrackData[I].Data[J].BParm2 < 127) then
             Banks[TrackData[I].Data[J].Status and $F] := TrackData[I].Data[J].BParm2;
         12:
